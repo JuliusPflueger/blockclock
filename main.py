@@ -1,8 +1,9 @@
-from view import BlockClockApp
-
 def main():
-    app = BlockClockApp()
-    app.run()
+    # Keep Tk and Pillow out of the spawned network process.
+    from view import BlockClockApp
+
+    BlockClockApp().run()
+
 
 if __name__ == "__main__":
     main()

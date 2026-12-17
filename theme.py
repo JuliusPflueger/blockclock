@@ -39,27 +39,28 @@ default_colors = {
 }
 
 def init_fonts(root):
+    global blockheight_font, detail_font, card_value_font, card_title_font
+    global eyebrow_font, small_font, small_font_italic, tiny_font
+
+    blockheight_font = font.Font(root=root, family=FAMILY)
+    detail_font = font.Font(root=root, family=FAMILY)
+    card_value_font = font.Font(root=root, family=FAMILY, weight="bold")
+    card_title_font = font.Font(root=root, family=FAMILY)
+    eyebrow_font = font.Font(root=root, family=FAMILY, weight="bold")
+    small_font = font.Font(root=root, family=FAMILY)
+    small_font_italic = font.Font(root=root, family=FAMILY, slant="italic")
+    tiny_font = font.Font(root=root, family=FAMILY)
     update_fonts(root)
 
+
 def update_fonts(root):
-    global blockheight_font, detail_font, card_value_font, card_title_font, eyebrow_font, small_font, small_font_italic, tiny_font
-
-    blockheight_font = font.Font(
-        family=FAMILY,
-        size=view_utils.get_scaled_font(root, BLOCK_HEIGHT_FONT_SIZE),
-        weight="normal"
-    )
-
-    detail_font = font.Font(
-        family=FAMILY,
-        size=view_utils.get_scaled_font(root, 32),
-        weight="normal"
-    )
-
-    card_value_font = font.Font(family=FAMILY, size=view_utils.get_scaled_font(root, 28), weight="bold")
-    card_title_font = font.Font(family=FAMILY, size=view_utils.get_scaled_font(root, 16), weight="normal")
-    eyebrow_font = font.Font(family=FAMILY, size=view_utils.get_scaled_font(root, 16), weight="bold")
-
-    small_font = font.Font(family=FAMILY, size=view_utils.get_scaled_font(root, 20))
-    small_font_italic = font.Font(family=FAMILY, size=view_utils.get_scaled_font(root, 18), slant="italic")
-    tiny_font = font.Font(family=FAMILY, size=view_utils.get_scaled_font(root, 14))
+    width, height = view_utils.get_active_monitor_geometry(root)
+    scale = min(width / 1920, height / 1080, 2)
+    for face, base in (
+        (blockheight_font, BLOCK_HEIGHT_FONT_SIZE), (detail_font, 32),
+        (card_value_font, 28), (card_title_font, 16), (eyebrow_font, 16),
+        (small_font, 20), (small_font_italic, 18), (tiny_font, 14),
+    ):
+        size = max(20, int(base * scale))
+        if face["size"] != size:
+            face.configure(size=size)

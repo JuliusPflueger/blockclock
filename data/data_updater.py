@@ -4,12 +4,10 @@ import time
 from dataclasses import dataclass
 from typing import List, Tuple, Union
 
+import requests
+
 import utils
-import client.mempool_client as mempool_client
-import client.blockstream_client as blockstream_client
-
-
-BLOCK_FETCH_RETRY_DELAY_SECONDS = 1
+from client.api import ApiClient
 
 
 @dataclass(frozen=True)
@@ -58,32 +56,6 @@ class Snapshot:
         return [(name, values[name]) for name in enabled_names if name in values]
 
 
-def _fetch_block_height() -> int:
-    while True:
-        try:
-            block_height = mempool_client.get_block_height()
-            if isinstance(block_height, int) and block_height > 0:
-                return block_height
-        except (mempool_client.requests.exceptions.RequestException, ValueError):
-            pass
-
-        time.sleep(BLOCK_FETCH_RETRY_DELAY_SECONDS)
-
-
-def _fetch_block_hash_and_details(block_height: int) -> Tuple[str, dict]:
-    while True:
-        try:
-            block_hash = blockstream_client.get_block_hash(block_height)
-            if block_hash:
-                block_details = blockstream_client.get_block_details(block_hash)
-                if isinstance(block_details, dict) and block_details:
-                    return block_hash, block_details
-        except (blockstream_client.requests.exceptions.RequestException, ValueError):
-            pass
-
-        time.sleep(BLOCK_FETCH_RETRY_DELAY_SECONDS)
-
-
 def get_time_since_last_block(block_details: dict) -> str:
     timestamp = block_details.get("timestamp")
 
@@ -98,58 +70,75 @@ def get_time_since_last_block(block_details: dict) -> str:
     return f"{elapsed_seconds // 60} min ago"
 
 
-def get_block_finder_name(block_hash: str) -> str:
-    try:
-        block_details = mempool_client.get_block_details_v1(block_hash)
-    except (mempool_client.requests.exceptions.RequestException, ValueError):
-        return "Unknown"
-
-    if not isinstance(block_details, dict):
-        return "Unknown"
-
-    pool = block_details.get("extras", {}).get("pool")
-    if not isinstance(pool, dict):
-        return "Unknown"
-
-    return pool.get("name") or "Unknown"
-
-
 class DataUpdater:
+    def __init__(self, api: ApiClient):
+        self.api = api
+        self.block_hash = None
+        self.priced_at = self.mined_at = float("-inf")
+
+    def _load_block(self, height, block_hash):
+        details = self.api.block_details(block_hash)
+        if details["height"] != height or details["id"] != block_hash:
+            raise ValueError("Inconsistent block data")
+        try:
+            block = self.api.mempool(f"/v1/block/{block_hash}")
+            extras = block.get("extras") or {}
+        except (requests.RequestException, ValueError):
+            extras = {}
+        finder = (extras.get("pool") or {}).get("name") or "Unknown"
+        fees = extras.get("totalFees")
+        if fees is None:
+            coinbase = self.api.mempool(f"/block/{block_hash}/txs")[0]
+            reward = sum(output["value"] for output in coinbase["vout"])
+            fees = reward - round(utils.calculate_block_subsidy(height) * 1e8)
+        adjustment = self.api.mempool("/v1/difficulty-adjustment")
+        # Validate before replacing the single cached block.
+        details = {
+            "difficulty": float(details["difficulty"]),
+            "timestamp": int(details["timestamp"]),
+            "tx_count": int(details["tx_count"]),
+        }
+        adjustment = {
+            "progressPercent": float(adjustment["progressPercent"]),
+            "remainingBlocks": int(adjustment["remainingBlocks"]),
+        }
+        self.fees = fees / 1e8
+        self.adjustment = adjustment
+        self.finder = str(finder)[:128]
+        self.details = details
+        self.block_hash = block_hash
+
     def fetch(self) -> Snapshot:
-        block_height = _fetch_block_height()
+        block_height = self.api.mempool("/blocks/tip/height")
+        if type(block_height) is not int or block_height <= 0:
+            raise ValueError("Invalid height")
+        block_hash = self.api.block_hash(block_height)
+        if self.block_hash != block_hash:
+            self._load_block(block_height, block_hash)
         halving_progress, blocks_until_halving = utils.get_halving_progress(block_height)
 
-        block_hash, block_details = _fetch_block_hash_and_details(block_height)
-
-        difficulty_information = mempool_client.get_difficulty_information()
-        mining_data = mempool_client.get_mining_data()
-        mempool_details = mempool_client.get_mempool_details()
-
-        tx_count_in_mempool = mempool_details.get("count", "N/A")
-        total_fees_in_mempool = mempool_details.get("total_fee", "N/A")
-
-        transactions = mempool_client.get_transactions(block_hash)
-        coinbase_tx = transactions[0]
-        total_block_reward = sum(output["value"] for output in coinbase_tx["vout"]) / 1e8
-
-        block_subsidy = utils.calculate_block_subsidy(block_height)
-        total_fees_btc = total_block_reward - block_subsidy
-        btc_price_usd = mempool_client.get_price().get("USD")
-        total_fees_usd = btc_price_usd * total_fees_btc
-        block_finder_name = get_block_finder_name(block_hash)
+        now = time.monotonic()
+        if now - self.mined_at >= 600:
+            mining = self.api.mempool("/v1/mining/hashrate/1m")
+            self.hashrate = float(mining["currentHashrate"])
+            self.mined_at = now
+        if now - self.priced_at >= 60:
+            self.price = float(self.api.mempool("/v1/prices")["USD"])
+            self.priced_at = now
+        mempool = self.api.mempool("/mempool")
 
         return Snapshot(
             block_height=block_height,
-            time_since_last_block_text=get_time_since_last_block(block_details),
-            block_details=block_details,
-            difficulty_information=difficulty_information,
-            mining_data=mining_data,
-            tx_count_in_mempool=tx_count_in_mempool,
-            total_fees_in_mempool=total_fees_in_mempool,
+            time_since_last_block_text=get_time_since_last_block(self.details),
+            block_details=self.details,
+            difficulty_information=self.adjustment,
+            mining_data={"currentHashrate": self.hashrate},
+            tx_count_in_mempool=int(mempool["count"]),
+            total_fees_in_mempool=int(mempool["total_fee"]),
             halving_progress=halving_progress,
             blocks_until_halving=blocks_until_halving,
-            total_fees_btc=total_fees_btc,
-            total_fees_usd=total_fees_usd,
-            btc_price_usd=btc_price_usd,
-            block_finder_name=block_finder_name,
+            total_fees_btc=self.fees,
+            total_fees_usd=self.price * self.fees,
+            btc_price_usd=self.price,
+            block_finder_name=self.finder,
         )

@@ -26,8 +26,5 @@ def schedule_resize(app):
     )
 
 def resize_ui(app):
-    view_utils.resize_fonts(app.root, app.label_block_height, app.label_last_block_time)
-    app.label_last_updated.config(font=theme.tiny_font)
-    for _card, title, value in app.detail_cards:
-        title.config(font=theme.card_title_font)
-        value.config(font=theme.card_value_font)
+    app.resize_id = None
+    theme.update_fonts(app.root)

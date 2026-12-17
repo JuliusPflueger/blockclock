@@ -85,7 +85,22 @@ For fullscreen use on a Raspberry Pi, start the app from a graphical desktop ses
 
 ## Troubleshooting
 
-If the main screen shows `Error`, the data could not be loaded. Check:
+The display keeps the last values during an outage and shows `retrying`. A single background process reuses HTTP connections. Each request has a 4-second connect timeout and an 8-second read timeout. If an entire refresh stalls for 90 seconds, the app stops the worker and starts a fresh one on the next attempt. Retry delays increase from 20 seconds to 5 minutes, then reset after a successful refresh.
+
+Block details are cached by hash. The price refreshes about once a minute and the hashrate about every ten minutes. For long-running installations, check the last successful refresh time and system health from another terminal or via SSH:
+
+```bash
+cat /tmp/blockclock-status.json
+free -h
+df -h /
+vcgencmd get_throttled
+vcgencmd measure_temp
+journalctl -k -b | grep -Ei 'oom|out of memory|under.?voltage|throttl|mmc|I/O error'
+```
+
+The status file path can be overridden with `BLOCKCLOCK_STATUS_FILE`. If the whole Pi stopped responding and you had to reboot, use `journalctl -k -b -1` to inspect the previous boot if persistent logs are available.
+
+For connection or startup problems, check:
 
 - Internet connection
 - Whether the dependencies are installed

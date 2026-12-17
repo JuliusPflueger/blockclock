@@ -37,23 +37,29 @@ def report_success(block_height: int, block_finder_name: str) -> None:
 def report_failure() -> None:
     """Preserve the last success time, but make the current state explicitly bad."""
     target = status_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
     previous = {}
     try:
         previous = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         pass
+    if not isinstance(previous, dict):
+        previous = {}
     previous["status"] = "error"
     previous["last_error_at"] = datetime.now(timezone.utc).isoformat()
     _atomic_write(target, previous)
 
 
 def _atomic_write(target: Path, payload: dict) -> None:
-    with tempfile.NamedTemporaryFile(
+    # Ephemeral status only needs atomic visibility, not a disk sync per refresh.
+    temporary = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", delete=False
-    ) as temporary:
-        json.dump(payload, temporary)
-        temporary.write("\n")
-        temporary.flush()
-        os.fsync(temporary.fileno())
-        temporary_name = temporary.name
-    os.replace(temporary_name, target)
+    )
+    try:
+        with temporary:
+            json.dump(payload, temporary)
+            temporary.write("\n")
+        os.replace(temporary.name, target)
+    except Exception:
+        Path(temporary.name).unlink(missing_ok=True)
+        raise

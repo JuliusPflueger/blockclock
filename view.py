@@ -7,7 +7,7 @@ from PIL import Image, ImageTk
 
 import controls.controls_service as controls_service
 import theme
-from data.data_updater import DataUpdater
+from data.worker import FetchWorker
 from data import status_reporter
 from settings import SettingsFrame
 
@@ -30,9 +30,10 @@ class BlockClockApp:
         self.backlight_on = True
         self.resize_id = None
         self.cursor_hide_id = None
-        self.update_after_id = None
+        self.snapshot = None
+        self.delay = 20
         self.last_successful_refresh = "—"
-        self.updater = DataUpdater()
+        self.worker = FetchWorker()
         self.enabled_infos = [
             "Txs Last Block", "Fees Last Block", "Mempool Fees", "Mempool Txs",
             "Difficulty", "Halving", "Next Adjustment", "Hashrate"
@@ -40,9 +41,9 @@ class BlockClockApp:
 
         self.settings_frame = SettingsFrame(self.root, self)
         self.create_layout()
-        self.update_data()
+        self.root.after_idle(self.update_data)
         controls_service.setup_key_bindings(self)
-        self.root.bind("<Configure>", lambda event: controls_service.schedule_resize(self))
+        self.root.bind("<Configure>", lambda event: controls_service.schedule_resize(self) if event.widget is self.root else None)
         self.root.bind_all("<Motion>", self.reset_cursor_timeout, add="+")
         self.hide_cursor()
 
@@ -128,41 +129,74 @@ class BlockClockApp:
 
     def update_data(self):
         try:
-            snapshot = self.updater.fetch()
-            self.label_block_height.config(text=str(snapshot.block_height))
-            self.label_last_block_time.config(text=f"{snapshot.time_since_last_block_text}  ·  {snapshot.block_finder_name}")
-            self.last_successful_refresh = datetime.datetime.now(LOS_ANGELES_TIMEZONE).strftime("%H:%M:%S")
-            self.label_last_updated.config(text=f"last refresh · {self.last_successful_refresh}")
+            self.worker.start_fetch()
+        except Exception:
+            logging.exception("Cannot start refresh")
+            self.worker.close()
+            self._finish_refresh(False)
+        else:
+            self.root.after(250, self._poll_refresh)
 
-            visible = snapshot.detail_cards(self.enabled_infos)
-            for index, (card, title, value) in enumerate(self.detail_cards):
-                if index < len(visible):
+    def _poll_refresh(self):
+        try:
+            result = self.worker.poll()
+        except Exception:
+            logging.exception("Restarting network worker")
+            self.worker.close()
+            result = False
+        if result is None:
+            self.root.after(250, self._poll_refresh)
+        else:
+            self._finish_refresh(result)
+
+    def _finish_refresh(self, snapshot):
+        try:
+            if snapshot:
+                self._render_cards(snapshot)
+                self.label_block_height.config(text=str(snapshot.block_height))
+                self.label_last_block_time.config(
+                    text=f"{snapshot.time_since_last_block_text}  ·  {snapshot.block_finder_name}")
+                self.last_successful_refresh = datetime.datetime.now(LOS_ANGELES_TIMEZONE).strftime("%H:%M:%S")
+                self.label_last_updated.config(text=f"last refresh · {self.last_successful_refresh}")
+                self.snapshot = snapshot
+                self.delay = 20
+                self.root.update_idletasks()
+                status_reporter.report_success(snapshot.block_height, snapshot.block_finder_name)
+            else:
+                self.label_last_block_time.config(text="Unable to reach the Bitcoin network")
+                self.label_last_updated.config(text=f"last refresh · {self.last_successful_refresh} · retrying")
+                status_reporter.report_failure()
+        except Exception:
+            logging.exception("Failed to refresh display or status file")
+        finally:
+            self.root.after(self.delay * 1000, self.update_data)
+            if not snapshot:
+                self.delay = min(300, self.delay * 2)
+
+    def _render_cards(self, snapshot):
+        visible = snapshot.detail_cards(self.enabled_infos)
+        for index, (card, title, value) in enumerate(self.detail_cards):
+            if index < len(visible):
+                if not card.winfo_manager():
                     card.grid()
-                    title.config(text=self._card_title(visible[index][0]))
-                    value.config(text=visible[index][1])
-                else:
-                    card.grid_remove()
-            # This is deliberately written only after the visible labels have
-            # been updated
-            self.root.update_idletasks()
-            status_reporter.report_success(snapshot.block_height, snapshot.block_finder_name)
-        except Exception as error:
-            logging.exception("Error fetching data: %s", error)
-            self.label_last_block_time.config(text="Unable to reach the Bitcoin network")
-            self.label_last_updated.config(text=f"last refresh · {self.last_successful_refresh} · retrying")
-            status_reporter.report_failure()
-
-        self.update_after_id = self.root.after(10_000, self.update_data)
+                name, text = visible[index]
+                if title["text"] != self._card_title(name):
+                    title.config(text=self._card_title(name))
+                if value["text"] != text:
+                    value.config(text=text)
+            elif card.winfo_manager():
+                card.grid_remove()
 
     def update_enabled_infos(self, selected):
         self.enabled_infos = list(selected)
-        if self.update_after_id is not None:
-            self.root.after_cancel(self.update_after_id)
-            self.update_after_id = None
-        self.update_data()
+        if self.snapshot:
+            self._render_cards(self.snapshot)
 
     def run(self):
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self.worker.close()
 
     def refresh_theme(self):
         bg = theme.customizable_colors["background"]
